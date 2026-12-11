@@ -200,7 +200,7 @@ async function outboxStatus() {
   const listed = await admin.storage.from(OUTBOX).list("", { limit: 1000 });
   const out = [];
   for (const item of listed.data || []) {
-    if (item.id) continue;
+    if (item.id || item.name.startsWith("_")) continue;
     const m = await admin.storage.from(OUTBOX).download(`${item.name}/meta.json`);
     let meta = null;
     try {
@@ -211,6 +211,7 @@ async function outboxStatus() {
   return out;
 }
 
+const doneMeta = new Map(); // carpeta -> hora en que se puede limpiar (así no se descarga su meta.json en cada vuelta)
 async function drainOutbox() {
   const admin = outboxClient();
   if (!admin) {
@@ -223,11 +224,16 @@ async function drainOutbox() {
     health.outbox = `error: ${listed.error.message}`;
     return;
   }
-  health.outbox = `ok (${(listed.data || []).length} carpetas)`;
+  health.outbox = `ok (${(listed.data || []).filter((i) => !i.id && !i.name.startsWith("_")).length} carpetas)`;
   health.outboxAt = Date.now();
+  const seen = new Set();
   for (const item of listed.data || []) {
-    if (item.id) continue;
+    if (item.id || item.name.startsWith("_")) continue;
     const id = item.name;
+    seen.add(id);
+    // Ya terminada (guardada/error) y aún no vence: no se vuelve a descargar su meta.json.
+    const done = doneMeta.get(id);
+    if (done && Date.now() < done) continue;
     const metaRes = await admin.storage.from(OUTBOX).download(`${id}/meta.json`);
     if (metaRes.error || !metaRes.data) continue;
     const meta = JSON.parse(await metaRes.data.text());
@@ -237,6 +243,10 @@ async function drainOutbox() {
     }
     if ((meta.status === "saved" || meta.status === "error") && Date.now() - Number(meta.createdAt || 0) > 2 * 60 * 60 * 1000) {
       await admin.storage.from(OUTBOX).remove([`${id}/meta.json`]);
+      continue;
+    }
+    if (meta.status === "saved" || meta.status === "error") {
+      doneMeta.set(id, Number(meta.createdAt || Date.now()) + 2 * 60 * 60 * 1000 + 1000);
       continue;
     }
     if (meta.status !== "pending") continue;
@@ -271,6 +281,7 @@ async function drainOutbox() {
       console.log("Outbox error", e && e.message);
     }
   }
+  for (const k of doneMeta.keys()) if (!seen.has(k)) doneMeta.delete(k);
 }
 
 /* Lista de PDF exportados en la nube: así las otras computadoras y el celular saben si ya existe. */
@@ -299,7 +310,7 @@ function readCid() {
   });
 }
 async function refreshOdMap() {
-  if (Date.now() - odMap.at < 60 * 1000) return;
+  if (Date.now() - odMap.at < 5 * 60 * 1000) return;
   odMap.at = Date.now();
   try {
     if (!odCid) odCid = await readCid();
@@ -403,12 +414,15 @@ pushIndex().catch(() => {});
 
 setInterval(() => {
   drainOutbox().catch((e) => console.log("Outbox", e && e.message));
-}, 3000);
+}, 5000);
 drainOutbox().catch(() => {});
 
 /* Registro (Excel RETURNED CHECK LOG): cada cierto tiempo pasa los reportes al Excel y sube una copia para verla en la app. */
 const LOG_STATE = path.join(HERE, "log-state.json");
 let logBusy = false;
+let notesCache = null;
+let notesSig = "";
+let notesAt = 0;
 let logDecisions = [];
 let logLast = { at: null, ok: null, locked: false, pending: 0, adoptable: 0, written: 0, errors: [], rowsInExcel: 0, file: LOG_FILE };
 let logHash = "";
@@ -427,8 +441,19 @@ async function logTick(adoptAll = false, adoptIds = []) {
   }
   logBusy = true;
   try {
-    const { data, error } = await admin.from("notes").select("id,title,tags,values,created_at,updated_at").limit(5000);
-    if (error) throw new Error(error.message);
+    // Consulta liviana (id + fecha): la descarga completa de las notas solo se hace si algo cambió (o cada 10 min).
+    const sig = await admin.from("notes").select("id,updated_at").limit(5000);
+    if (sig.error) throw new Error(sig.error.message);
+    const sigStr = (sig.data || []).map((n) => n.id + n.updated_at).sort().join("|");
+    let data = notesCache;
+    if (!data || sigStr !== notesSig || Date.now() - notesAt > 10 * 60 * 1000) {
+      const full = await admin.from("notes").select("id,title,tags,values,created_at,updated_at").limit(5000);
+      if (full.error) throw new Error(full.error.message);
+      data = full.data || [];
+      notesCache = data;
+      notesSig = sigStr;
+      notesAt = Date.now();
+    }
     // Solicitudes de "quitar del registro" que dejó la app (_log/del/*.json)
     const delFiles = [];
     const deletions = [];
